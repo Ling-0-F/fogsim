@@ -40,10 +40,11 @@ def calibrate(dax, out, check_only, engine):
     packed, expected = reference_generation(dax)
     widths = calibration_widths(engine)
     if check_only:
-        for lanes in widths:
-            if lanes >= 64:
-                checked_call(packed, expected, lanes, engine)
+        checks = [width for width in widths if width >= 64 or (engine == "cuda" and width == 32)]
+        for lanes in checks:
+            checked_call(packed, expected, lanes, engine)
         print("All 1,000 GPU fitness values equal the archived Python reference.")
+        print("Checked block widths " + ", ".join(map(str, checks)) + ".")
         return
     out.mkdir(parents=True, exist_ok=False)
     rows = []
@@ -75,7 +76,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, help="New benchmark output directory")
     mode.add_argument(
-        "--check-only", action="store_true", help="Verify the 1,000 archived scores at the supported 64- and 128-thread widths"
+        "--check-only", action="store_true", help="Verify all 1,000 archived scores at the supported training widths"
     )
     args = parser.parse_args()
     calibrate(args.dax, args.out, args.check_only, args.engine)

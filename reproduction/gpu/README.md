@@ -39,18 +39,18 @@ Small/1 场景含一台移动设备、20 台边缘服务器和 20 台云服务�
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install 'deap==1.4.4' 'numpy==2.2.6' 'moocore==0.3.2'
-python -m zipfile -e 'python实现/fogsim-0.4.0-B04.zip' .venv/fogsim-study
-study_pkg="$PWD/.venv/fogsim-study/fogsim-0.4.0"
+study_pkg="$PWD/python实现/fogsim-0.4.0-B04/fogsim-0.4.0"
 export PYTHONPATH="$study_pkg/src:$PWD/reproduction"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 ```
 
-**NVIDIA CUDA。** 以下目标为 RTX 3080 Ti 的计算能力 8.6，可按实际显卡调整 `-arch`。两种编译命令都关闭乘加融合，以保留 B04 的运算顺序。
+**NVIDIA CUDA。** 下例读取设备 0 的计算能力。设备目标在 Tesla T4 上为 `sm_75`，在 RTX 3080 Ti 上为 `sm_86`。两种编译命令都关闭乘加融合，以保留 B04 的运算顺序。
 
 ```sh
 gpu_engine=cuda
-export FOGSIM_CUDA_LIBRARY="$PWD/.venv/fogsim-study/libfogsim_cuda.so"
-/usr/local/cuda/bin/nvcc -O2 -std=c++17 --fmad=false -arch=sm_86 -Xcompiler=-fPIC -shared \
+cuda_cc=$(nvidia-smi -i 0 --query-gpu=compute_cap --format=csv,noheader | tr -d '.[:space:]')
+export FOGSIM_CUDA_LIBRARY="$PWD/.venv/libfogsim_cuda.so"
+/usr/local/cuda/bin/nvcc -O2 -std=c++17 --fmad=false -arch="sm_$cuda_cc" -Xcompiler=-fPIC -shared \
   reproduction/gpu/fitness.cu -o "$FOGSIM_CUDA_LIBRARY"
 ```
 
@@ -58,12 +58,12 @@ export FOGSIM_CUDA_LIBRARY="$PWD/.venv/fogsim-study/libfogsim_cuda.so"
 
 ```sh
 gpu_engine=musa
-export FOGSIM_MUSA_LIBRARY="$PWD/.venv/fogsim-study/libfogsim_musa.so"
+export FOGSIM_MUSA_LIBRARY="$PWD/.venv/libfogsim_musa.so"
 /usr/local/musa/bin/mcc -O2 -std=c++17 --fmad=false -fPIC -shared reproduction/gpu/fitness.mu \
   -L/usr/local/musa/lib -Wl,-rpath,/usr/local/musa/lib -lmusart -o "$FOGSIM_MUSA_LIBRARY"
 ```
 
-编译选定的后端后，重建演化种子 50001 的初代，在加载库支持的 64 和 128 线程宽度上，把全部 1,000 个结果按原顺序与 B04 Python 保存的分数逐值比较。[Python 对照](fixtures/first-generation.csv)
+编译选定的后端后，重建演化种子 50001 的初代，把全部 1,000 个结果按原顺序与 B04 Python 保存的分数逐值比较。CUDA 检查 32、64 及加载库支持的 128 线程，MUSA 检查其支持的 64 和 128 线程。[Python 对照](fixtures/first-generation.csv)
 
 ```sh
 python -m gpu.calibrate --engine "$gpu_engine" --dax "$study_pkg/dax" --check-only
