@@ -215,6 +215,13 @@ def selected_library(engine):
     )
 
 
+def calibration_widths(engine):
+    """Include wider blocks when the loaded backend implements the new native interface."""
+    widths = (1, 4, 8, 16, 32, 64)
+    _, _, many = _native_functions(selected_library(engine))
+    return (*widths, 128) if many is not None else widths
+
+
 def option_columns(shape, floats):
     columns, extra = divmod(len(floats) - shape.workflows - shape.words, 3 * shape.tasks)
     if extra or columns not in (shape.resources, shape.resources - shape.mobiles + 1):
