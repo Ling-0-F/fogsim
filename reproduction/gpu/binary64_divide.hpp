@@ -2,8 +2,8 @@
 #include <cstdint>
 
 namespace fitness {
-// Restoring integer division produces all binary64 significand bits plus the
-// exact remainder. This also works on devices without a reliable FP64 divide.
+// Estimate the significand quotient with two reciprocal refinements. The
+// integer residual corrects it before the single round-to-nearest-even step.
 FOG_HD double divide_round_nearest(double numerator, double denominator) {
     using Word = std::uint64_t;
     constexpr Word sign_bit = Word{1} << 63;
@@ -60,13 +60,25 @@ FOG_HD double divide_round_nearest(double numerator, double denominator) {
         return result.number;
     }
     const int fractional_bits = exponent >= -1022 ? 52 : exponent + 1074;
-    Word quotient = 1, remainder = ma - mb;
-    for (int k = 0; k < fractional_bits; ++k) {
-        remainder <<= 1;
-        const bool bit = remainder >= mb;
-        quotient = (quotient << 1) | static_cast<Word>(bit);
-        if (bit)
-            remainder -= mb;
+    const double denominator_value = static_cast<double>(mb);
+    double inverse = static_cast<double>(1.0f / static_cast<float>(mb));
+    inverse *= 2.0 - denominator_value * inverse;
+    inverse *= 2.0 - denominator_value * inverse;
+    Bits scale;
+    scale.bits = static_cast<Word>(1023 + fractional_bits) << 52;
+    Word quotient = static_cast<Word>((static_cast<double>(ma) * inverse) * scale.number);
+    // The normalized factors have at most 53 significant bits. A binary32
+    // reciprocal and two binary64 Newton steps leave only a few quotient units
+    // of error. The true signed residual fits in int64, so subtracting the
+    // low 64-bit products gives its exact two's-complement representation.
+    Word remainder = (ma << fractional_bits) - quotient * mb;
+    while (remainder & sign_bit) {
+        --quotient;
+        remainder += mb;
+    }
+    while (remainder >= mb) {
+        ++quotient;
+        remainder -= mb;
     }
     const Word twice = remainder << 1;
     if (twice > mb || (twice == mb && (quotient & 1)))

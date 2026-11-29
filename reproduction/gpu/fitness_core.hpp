@@ -14,8 +14,19 @@ namespace fitness {
 struct Shape {
     int tasks, resources, workflows, mobiles, edges, warmup, policies, words;
 };
+struct Instruction {
+    unsigned char op, lhs, rhs, dest;
+};
+struct Program {
+    int size, result, resource_dependent;
+    bool static_route;
+    Instruction instructions[127];
+};
 struct Input {
+    const Program *decoded;
+    int columns;
     const int *workflow, *owner, *first, *parents, *child_offsets, *children, *numeric, *programs, *code;
+    const int *initial_heap;
     const double *release, *upload, *processing, *download, *literals;
 };
 struct State {
@@ -25,8 +36,8 @@ struct State {
 struct Scratch {
     int heap_size, stage_size, event, count, chosen, events, error;
     double now;
-    int picks[64];
-    double scores[64];
+    int picks[128];
+    double scores[128];
 };
 
 FOG_HD int lane() {
@@ -51,15 +62,18 @@ FOG_HD void barrier() {
 FOG_HD int ints_in(Shape d) {
     return 3 * d.tasks + 2 * d.workflows + 2 + d.edges + d.resources + 2 * d.policies + 1 + d.words;
 }
-FOG_HD size_t doubles_in(Shape d) {
-    return d.workflows + static_cast<size_t>(3) * d.resources * d.tasks + d.words;
+FOG_HD size_t doubles_in(Shape d, int columns) {
+    return d.workflows + static_cast<size_t>(3) * columns * d.tasks + d.words;
 }
 FOG_HD int ints_per_policy(Shape d) {
     return d.workflows + 4 * d.tasks + 2 * (d.tasks + d.workflows + 2) + 4 * d.resources;
 }
 FOG_HD int doubles_per_policy(Shape d) { return 5 * d.tasks + 3 * d.resources; }
-FOG_HD Input input(Shape d, const int *i, const double *x) {
+FOG_HD Input input(Shape d, const int *i, const double *x, int columns) {
     Input a;
+    a.initial_heap = i + ints_in(d) + d.policies;
+    a.decoded = nullptr;
+    a.columns = columns;
     a.workflow = i;
     i += d.tasks;
     a.owner = i;
@@ -77,7 +91,7 @@ FOG_HD Input input(Shape d, const int *i, const double *x) {
     a.programs = i;
     i += 2 * d.policies + 1;
     a.code = i;
-    const size_t cells = static_cast<size_t>(d.tasks) * d.resources;
+    const size_t cells = static_cast<size_t>(d.tasks) * columns;
     a.release = x;
     x += d.workflows;
     a.upload = x;
@@ -238,10 +252,94 @@ enum Op {
     Min,
     Max
 };
+FOG_HD void decode_program(const int *code, int length, Program &program) {
+    program.static_route = false;
+    program.resource_dependent = 1;
+    program.size = -1;
+    if (length < 1 || length > 255)
+        return;
+    int slots[16], used = 0, n = 0;
+    bool uses_resource = false, fixed = true;
+    for (int i = 0; i < length; ++i) {
+        int op = code[i];
+        if (op >= PT && op < Literal) {
+            if (used == 16)
+                return;
+            slots[used++] = op;
+            fixed &= op <= DT;
+            if (op <= MRT)
+                uses_resource = true;
+        } else if (op > Literal && op <= Max && used >= 2) {
+            int right = slots[--used], left = slots[used - 1], dest = 10 + used - 1;
+            program.instructions[n++] = {static_cast<unsigned char>(op), static_cast<unsigned char>(left),
+                                         static_cast<unsigned char>(right), static_cast<unsigned char>(dest)};
+            slots[used - 1] = dest;
+        } else
+            return;
+    }
+    if (used == 1) {
+        program.size = n;
+        program.result = slots[0];
+        program.static_route = fixed;
+        program.resource_dependent = uses_resource;
+    }
+}
+FOG_HD size_t option_cell(int t, int r, Shape d, Input a) {
+    const int col = a.columns == d.resources ? r : (r < d.mobiles ? 0 : r - d.mobiles + 1);
+    return static_cast<size_t>(t) * a.columns + col;
+}
+FOG_HD double apply_op(int op, double x, double b) {
+    switch (op) {
+    case Add:
+        x += b;
+        break;
+    case Subtract:
+        x -= b;
+        break;
+    case Multiply:
+        x *= b;
+        break;
+    case Divide:
+#ifdef __MUSA_ARCH__
+        x = divide_round_nearest(x, b);
+#elif defined(__CUDA_ARCH__)
+        x = b == 0. ? 1. : __ddiv_rn(x, b);
+#else
+        x = b == 0. ? 1. : x / b;
+#endif
+        break;
+    case Min:
+        x = x < b ? x : b;
+        break;
+    default:
+        x = b < x ? x : b;
+    }
+    return x;
+}
 FOG_HD double score(int t, int r, bool routing, int p, Shape d, Input a, State s, double now) {
     double stack[16];
     int used = 0;
-    int program = 2 * p + static_cast<int>(routing), cell = t * d.resources + r, w = a.workflow[t];
+    int program = 2 * p + static_cast<int>(routing), w = a.workflow[t];
+    const size_t cell = option_cell(t, r, d, a);
+    const Program *compiled = a.decoded ? a.decoded + static_cast<int>(routing) : nullptr;
+    if (compiled && compiled->size >= 0) {
+        double values[26];
+        values[PT] = a.processing[cell];
+        values[UT] = a.upload[cell];
+        values[DT] = a.download[cell];
+        values[NIQ] = s.queued[r];
+        values[WIQ] = s.waiting_work[r];
+        values[TTIQ] = s.waiting_total[r];
+        values[MRT] = s.available[r];
+        values[TIS] = now - a.release[w];
+        values[TWT] = now - (routing ? (a.parents[t] ? 0. : a.release[w]) : s.arrival[t]);
+        values[NTR] = s.remaining[w];
+        for (int j = 0; j < compiled->size; ++j) {
+            auto ins = compiled->instructions[j];
+            values[ins.dest] = apply_op(ins.op, values[ins.lhs], values[ins.rhs]);
+        }
+        return values[compiled->result];
+    }
     for (int i = a.programs[program]; i < a.programs[program + 1]; ++i) {
         int op = a.code[i];
         if (op <= Literal) {
@@ -283,31 +381,7 @@ FOG_HD double score(int t, int r, bool routing, int p, Shape d, Input a, State s
             stack[used++] = x;
         } else {
             double b = stack[--used], x = stack[used - 1];
-            switch (op) {
-            case Add:
-                x += b;
-                break;
-            case Subtract:
-                x -= b;
-                break;
-            case Multiply:
-                x *= b;
-                break;
-            case Divide:
-#ifdef __MUSA_ARCH__
-                x = divide_round_nearest(x, b);
-#elif defined(__CUDA_ARCH__)
-                x = b == 0. ? 1. : __ddiv_rn(x, b);
-#else
-                x = b == 0. ? 1. : x / b;
-#endif
-                break;
-            case Min:
-                x = x < b ? x : b;
-                break;
-            default:
-                x = b < x ? x : b;
-            }
+            x = apply_op(op, x, b);
             stack[used - 1] = x;
         }
     }
@@ -331,23 +405,58 @@ FOG_HD bool better(int j, double x, int other, double y, bool routing, Input a, 
     return j < other;
 }
 FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, State s, Scratch &c) {
+    if (!routing && count == 1)
+        return 0;
+    if (routing && a.decoded && !a.decoded[1].resource_dependent) {
+        if (!lane()) {
+            c.chosen = -1;
+            for (int col = 0; col < count; ++col) {
+                int r =
+                    a.columns == d.resources ? col : (col ? d.mobiles + col - 1 : a.owner[a.workflow[item]]);
+                if (a.processing[option_cell(item, r, d, a)] > 0.) {
+                    c.chosen = r;
+                    break;
+                }
+            }
+        }
+        barrier();
+        return c.chosen;
+    }
     int best = -1;
     double value = 0.;
     for (int j = lane(); j < count; j += lanes()) {
-        const int t = routing ? item : s.list[j], r = routing ? j : item;
-        if (routing && a.processing[t * d.resources + r] <= 0.)
+        const int t = routing ? item : s.list[j];
+        int r = routing ? j : item;
+        if (routing && a.columns != d.resources)
+            r = j == 0 ? a.owner[a.workflow[t]] : d.mobiles + j - 1;
+        const int candidate = routing ? r : j;
+        if (routing && a.processing[option_cell(t, r, d, a)] <= 0.)
             continue;
         double x = score(t, r, routing, p, d, a, s, c.now);
-        if (better(j, x, best, value, routing, a, s)) {
-            best = j;
+        if (better(candidate, x, best, value, routing, a, s)) {
+            best = candidate;
             value = x;
         }
     }
     c.picks[lane()] = best;
     c.scores[lane()] = value;
     barrier();
+    // Each group reduces a contiguous range, retaining the original stable tie order.
+    constexpr int group = 8;
+    if (lane() % group == 0) {
+        for (int j = lane() + 1; j < lanes() && j < lane() + group; ++j) {
+            int candidate = c.picks[j];
+            if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s)) {
+                best = candidate;
+                value = c.scores[j];
+            }
+        }
+        c.picks[lane()] = best;
+        c.scores[lane()] = value;
+    }
+    barrier();
     if (!lane()) {
-        for (int j = 1; j < lanes(); ++j) {
+        for (int j = group; j < lanes(); j += group) {
             int candidate = c.picks[j];
             if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s)) {
                 best = candidate;
@@ -360,7 +469,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
     return c.chosen;
 }
 FOG_HD void reserve(int t, int r, Shape d, Input a, State s, Scratch &c) {
-    const int cell = t * d.resources + r;
+    const size_t cell = option_cell(t, r, d, a);
     double at = maximum(c.now, maximum(s.arrival[t], s.available[r]));
     s.start[t] = at;
     s.computed[t] = at + a.processing[cell];
@@ -376,7 +485,7 @@ FOG_HD void queue_sums(int t, int r, bool add, Shape d, Input a, State s) {
         s.waiting_total[r] = 0.;
         return;
     }
-    int cell = t * d.resources + r;
+    size_t cell = option_cell(t, r, d, a);
     double work = a.processing[cell], total = (work + a.upload[cell]) + a.download[cell];
     if (add) {
         s.waiting_work[r] += work;
@@ -389,7 +498,8 @@ FOG_HD void queue_sums(int t, int r, bool add, Shape d, Input a, State s) {
 FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, double *fitness) {
     for (int t = lane(); t < d.tasks; t += lanes()) {
         s.degree[t] = a.parents[t];
-        s.route[t] = -1;
+        if (!a.decoded || !a.decoded[1].static_route)
+            s.route[t] = -1;
         s.next[t] = -1;
     }
     for (int r = lane(); r < d.resources; r += lanes()) {
@@ -399,15 +509,11 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
     }
     for (int w = lane(); w < d.workflows; w += lanes())
         s.remaining[w] = a.first[w + 1] - a.first[w];
-    barrier();
+    for (int i = lane(); i < d.workflows; i += lanes())
+        s.heap[i] = a.initial_heap[i];
     if (!lane()) {
-        c.heap_size = c.stage_size = c.events = c.error = 0;
-        for (int owner = 0; owner < d.mobiles; ++owner) {
-            for (int w = 0; w < d.workflows; ++w)
-                if (a.owner[w] == owner)
-                    push(event(w, Release), s.stage, c.stage_size, d, a, s);
-            merge(d, a, s, c);
-        }
+        c.heap_size = d.workflows;
+        c.stage_size = c.events = c.error = 0;
     }
     barrier();
     while (true) {
@@ -486,11 +592,13 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
         if (kind == Finish || kind == Release) {
             for (int j = 0; j < c.count; ++j) {
                 int ready = s.list[j];
-                int r = choose(ready, d.resources, true, p, d, a, s, c);
+                int r = a.decoded && a.decoded[1].static_route
+                            ? s.route[ready]
+                            : choose(ready, a.columns, true, p, d, a, s, c);
                 if (!lane()) {
                     s.route[ready] = r;
                     s.sent[ready] = c.now;
-                    s.arrival[ready] = c.now + a.upload[ready * d.resources + r];
+                    s.arrival[ready] = c.now + a.upload[option_cell(ready, r, d, a)];
                     push(event(ready, Arrival), s.stage, c.stage_size, d, a, s);
                 }
                 barrier();
