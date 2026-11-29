@@ -443,6 +443,44 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
             value = x;
         }
     }
+#if defined(__CUDA_ARCH__) && !defined(__MUSA_ARCH__)
+    // In a complete CUDA warp, the comparator defines a total order on candidate IDs.
+    if (lanes() % 32 == 0) {
+        constexpr unsigned mask = 0xffffffffu;
+        const int local_lane = lane() % 32;
+        for (int offset = 16; offset > 0; offset /= 2) {
+            int candidate = __shfl_down_sync(mask, best, offset);
+            double candidate_value = __shfl_down_sync(mask, value, offset);
+            if (local_lane + offset < 32 && candidate >= 0 &&
+                better(candidate, candidate_value, best, value, routing, a, s)) {
+                best = candidate;
+                value = candidate_value;
+            }
+        }
+        if (lanes() == 32) {
+            int chosen = __shfl_sync(mask, best, 0);
+            __syncwarp(mask);
+            return chosen;
+        }
+        if (local_lane == 0) {
+            c.picks[lane() / 32] = best;
+            c.scores[lane() / 32] = value;
+        }
+        barrier();
+        if (!lane()) {
+            for (int w = 1; w < lanes() / 32; ++w) {
+                int candidate = c.picks[w];
+                if (candidate >= 0 && better(candidate, c.scores[w], best, value, routing, a, s)) {
+                    best = candidate;
+                    value = c.scores[w];
+                }
+            }
+            c.chosen = best;
+        }
+        barrier();
+        return c.chosen;
+    }
+#endif
     c.picks[lane()] = best;
     c.scores[lane()] = value;
     barrier();
