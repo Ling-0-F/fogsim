@@ -75,7 +75,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, help="New benchmark output directory")
     mode.add_argument(
-        "--check-only", action="store_true", help="Verify all 1,000 scores with one GPU launch"
+        "--check-only", action="store_true", help="Verify the 1,000 archived scores at the supported 64- and 128-thread widths"
     )
     args = parser.parse_args()
     calibrate(args.dax, args.out, args.check_only, args.engine)

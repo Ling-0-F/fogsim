@@ -85,7 +85,6 @@ class GpuBackend:
             events=shape.workflows + 3 * shape.tasks,
         )
 
-
     def test_streams(self, root, scale, devices, seeds, pair):
         batch, target_bytes = [], 64 * 1024 * 1024
         size = 0
@@ -94,7 +93,7 @@ class GpuBackend:
             values, kernel, wall = device_test_scores([row[1] for row in batch], self.lanes, self.engine)
             for j, ((seed, case, encoding), value) in enumerate(zip(batch, values, strict=True)):
                 shape = case[0]
-                # One launch has one timing. Attribute the shared cost once in the legacy timing columns.
+                # Record the batch's shared cost once in the existing per-stream timing columns.
                 stats = dict(unique=1, tasks=shape.tasks, encoding_s=encoding,
                              kernel_ms=kernel if j==0 else 0., call_wall_s=wall if j==0 else 0.)
                 index = len(self.batches["test"])

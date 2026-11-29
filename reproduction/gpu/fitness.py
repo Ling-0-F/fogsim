@@ -1,4 +1,4 @@
-"""Pack a B04 scenario and evaluate independent rule pairs in one GPU launch."""
+"""Pack a B04 scenario and evaluate independent rule pairs on the selected GPU."""
 
 from array import array
 import ctypes as ct
@@ -269,7 +269,7 @@ def device_scores(packed, lanes, engine):
 
 
 def device_test_scores(cases, lanes, engine):
-    """Evaluate one selected pair on several independent test streams in one launch."""
+    """Evaluate one selected pair on a batch of independent test streams."""
     _, _, fn = _native_functions(selected_library(engine))
     if fn is None:
         values, kernel, wall = [], 0.0, 0.0
