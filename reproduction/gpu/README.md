@@ -1,5 +1,11 @@
 # 用 NVIDIA CUDA 或摩尔线程 MUSA 训练双树 MTGP
 
+## Tesla T4 的完整搜索
+
+在同一张 Tesla T4 上运行 Small/1 的 **1,000 个体 × 51 代 × 30 次独立演化**，原版用时 **5 分 24.04 秒**，新版用时 **3 分 46.27 秒**，快 **1.43 倍**。包括繁殖、生成输入、GPU 仿真、验证、测试和写盘。两版得到相同的 30 份演化及验证记录、30 份测试文件，与此前 MUSA 和 CUDA 的记录逐字节一致。两版均为 32 线程，原版实测选出八路并发，新版选四路。新版平均每秒完成 6,302 次去重训练评价，驱动每秒采样的平均忙碌率为 98.36%，显存峰值为 573 MiB。并发校准另计 221.44 秒。[正式搜索](benchmark/scaling/t4/training.csv) · [并发校准](benchmark/scaling/t4/calibration.csv) · [耗时曲线](benchmark/scaling/t4/timing-curves.png)
+
+八个独立输入上，每批 1,000 对规则的 Small/3、Medium/3、Large/3 墙钟分别快 1.82、1.98、1.99 倍。Large/3 的第 26 次完整单进程演化从 166.48 秒降到 95.45 秒。CUDA 在整 warp 使用寄存器归约，保持原候选比较和平局顺序。在四条单独的确认输入上，与通用优化相比，这一步把 Small/1、Large/3 的每批墙钟再缩短 6.92%、5.06%。[各规模成对结果](benchmark/scaling/t4/holdout-summary.csv) · [单试次核验](benchmark/scaling/t4/single-trials.csv) · [两卡原始数据和复现](benchmark/scaling/README.md)
+
 ## MTT S4000 扩展
 
 新版 MUSA 入口默认每组 128 线程，按本端和合法服务器存储选项，预解码规则，并在选出优胜规则后合批执行独立测试流。在与旧版相同的八个输入和 1,000 对首代规则上，三台移动设备的 Small、Medium、Large 场景从生成输入到取得全批得分分别快 2.04、2.26、2.39 倍。Large 中保持工作流和服务器不变，把移动端槽位从 3 增加到 1,024，耗时从 4.761 秒变为 4.764 秒。按原物理资源逐任务核对了抽样规则的路由、派发、到达、开始、计算结束和完成时刻。
@@ -33,7 +39,7 @@ Small/1 场景含一台移动设备、20 台边缘服务器和 20 台云服务�
 
 ## 构建和核对
 
-以下 Linux 命令从仓库根目录执行。两台主机均使用 DEAP 1.4.4、NumPy 2.2.6 和 moocore 0.3.2。RTX 3080 Ti 使用 Python 3.12.3、CUDA Toolkit 12.8 和驱动 580.76.05。MTT S4000 使用 Python 3.10.8 和 MUSA 5.2。DAX 与 Python 模块均来自本仓库的 B04 分发包。
+以下 Linux 命令从仓库根目录执行。三台主机均使用 DEAP 1.4.4、NumPy 2.2.6 和 moocore 0.3.2。Tesla T4 使用 Python 3.10.8、CUDA Toolkit 11.8 和驱动 580.65.06。RTX 3080 Ti 使用 Python 3.12.3、CUDA Toolkit 12.8 和驱动 580.76.05。MTT S4000 使用 Python 3.10.8 和 MUSA 5.2。DAX 与 Python 模块均来自本仓库的 B04 分发包。
 
 ```sh
 python3 -m venv .venv
@@ -71,11 +77,11 @@ python -m gpu.calibrate --engine "$gpu_engine" --dax "$study_pkg/dax" --check-on
 
 ## 运行搜索
 
-日常训练沿用 `run_mtgp.py` 的参数、输出命名和 JSON/CSV 格式。默认引擎为 Python。下例中的 CUDA 参数来自上述 RTX 3080 Ti 记录，MUSA 参数来自新版同卡测量。输出目录使用新路径。
+日常训练沿用 `run_mtgp.py` 的参数、输出命名和 JSON/CSV 格式。默认引擎为 Python。下例给出新版 Tesla T4 与 MTT S4000 各自实测的 Small/1 配置。早期 RTX 3080 Ti 的记录使用 32 线程、8 路并发。其他型号可用下方校准入口测量。输出目录使用新路径。
 
 ```sh
 case "$gpu_engine" in
-  cuda) gpu_lanes=32; gpu_workers=8 ;;
+  cuda) gpu_lanes=32; gpu_workers=4 ;;
   musa) gpu_lanes=128; gpu_workers=4 ;;
 esac
 python reproduction/run_mtgp.py --engine "$gpu_engine" --profile paper --scales small --devices 1 \
