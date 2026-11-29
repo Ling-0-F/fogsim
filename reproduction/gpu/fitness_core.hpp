@@ -65,10 +65,13 @@ FOG_HD int ints_in(Shape d) {
 FOG_HD size_t doubles_in(Shape d, int columns) {
     return d.workflows + static_cast<size_t>(3) * columns * d.tasks + d.words;
 }
-FOG_HD int ints_per_policy(Shape d) {
-    return d.workflows + 4 * d.tasks + 2 * (d.tasks + d.workflows + 2) + 4 * d.resources;
+FOG_HD int ints_per_policy(Shape d, int stage_capacity) {
+    return d.workflows + 4 * d.tasks + (d.tasks + d.workflows + 2) + stage_capacity + 4 * d.resources;
 }
-FOG_HD int doubles_per_policy(Shape d) { return 5 * d.tasks + 3 * d.resources; }
+FOG_HD size_t workspace_doubles(Shape d, int policies, int trace_count) {
+    return static_cast<size_t>(policies) * (3 * d.tasks + 3 * d.resources) +
+           static_cast<size_t>(trace_count) * 2 * d.tasks;
+}
 FOG_HD Input input(Shape d, const int *i, const double *x, int columns) {
     Input a;
     a.initial_heap = i + ints_in(d) + d.policies;
@@ -103,9 +106,9 @@ FOG_HD Input input(Shape d, const int *i, const double *x, int columns) {
     a.literals = x;
     return a;
 }
-FOG_HD State state(Shape d, int p, int *ints, double *values) {
-    int *i = ints + static_cast<size_t>(p) * ints_per_policy(d);
-    double *x = values + static_cast<size_t>(p) * doubles_per_policy(d);
+FOG_HD State state(Shape d, int p, int *ints, double *values, int trace_count, int stage_capacity) {
+    int *i = ints + static_cast<size_t>(p) * ints_per_policy(d, stage_capacity);
+    double *x = values + workspace_doubles(d, p, p < trace_count ? p : trace_count);
     const int heap_capacity = d.tasks + d.workflows + 2;
     State s;
     s.remaining = i;
@@ -119,7 +122,7 @@ FOG_HD State state(Shape d, int p, int *ints, double *values) {
     s.heap = i;
     i += heap_capacity;
     s.stage = i;
-    i += heap_capacity;
+    i += stage_capacity;
     s.list = i;
     i += d.tasks;
     s.head = i;
@@ -129,14 +132,16 @@ FOG_HD State state(Shape d, int p, int *ints, double *values) {
     s.queued = i;
     i += d.resources;
     s.pending = i;
-    s.sent = x;
-    x += d.tasks;
+    s.sent = p < trace_count ? x : nullptr;
+    if (s.sent)
+        x += d.tasks;
     s.arrival = x;
     x += d.tasks;
     s.start = x;
     x += d.tasks;
-    s.computed = x;
-    x += d.tasks;
+    s.computed = p < trace_count ? x : nullptr;
+    if (s.computed)
+        x += d.tasks;
     s.finish = x;
     x += d.tasks;
     s.available = x;
@@ -472,8 +477,10 @@ FOG_HD void reserve(int t, int r, Shape d, Input a, State s, Scratch &c) {
     const size_t cell = option_cell(t, r, d, a);
     double at = maximum(c.now, maximum(s.arrival[t], s.available[r]));
     s.start[t] = at;
-    s.computed[t] = at + a.processing[cell];
-    s.finish[t] = s.computed[t] + a.download[cell];
+    const double computed = at + a.processing[cell];
+    if (s.computed)
+        s.computed[t] = computed;
+    s.finish[t] = computed + a.download[cell];
     if (!__builtin_isfinite(s.finish[t]) || s.finish[t] <= at)
         c.error = 1;
     s.pending[r] = 1;
@@ -597,7 +604,8 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
                             : choose(ready, a.columns, true, p, d, a, s, c);
                 if (!lane()) {
                     s.route[ready] = r;
-                    s.sent[ready] = c.now;
+                    if (s.sent)
+                        s.sent[ready] = c.now;
                     s.arrival[ready] = c.now + a.upload[option_cell(ready, r, d, a)];
                     push(event(ready, Arrival), s.stage, c.stage_size, d, a, s);
                 }

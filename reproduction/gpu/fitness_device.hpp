@@ -33,7 +33,8 @@ struct Event {
     } while (0)
 
 __global__ void generation(Shape d, const int *input_i, const double *input_d, int *work_i, double *work_d,
-                           int *status, double *scores, int columns, bool precompute) {
+                           int *status, double *scores, int columns, bool precompute, int trace_count,
+                           int stage_capacity) {
     int p = input_i[ints_in(d) + blockIdx.x];
     __shared__ Scratch scratch;
     __shared__ Program programs[2];
@@ -46,11 +47,12 @@ __global__ void generation(Shape d, const int *input_i, const double *input_d, i
     }
     barrier();
     a.decoded = programs;
-    simulate(p, d, a, state(d, p, work_i, work_d), scratch, status, scores);
+    simulate(p, d, a, state(d, p, work_i, work_d, trace_count, stage_capacity), scratch, status, scores);
 }
 
 // Candidate scores with only PT/UT/DT are independent of event history.
-__global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi, int cols) {
+__global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi, int cols,
+                              int stage_capacity) {
     constexpr int chunk = 16;
     const int p = ii[ints_in(d) + d.policies + d.workflows + blockIdx.x];
     Input a = input(d, ii, xx, cols);
@@ -61,7 +63,8 @@ __global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi,
     if (!lane())
         decode_program(a.code + a.programs[program], a.programs[program + 1] - a.programs[program], compiled);
     barrier();
-    int *routes = wi + static_cast<size_t>(p) * ints_per_policy(d) + d.workflows + d.tasks; // State::route
+    int *routes = wi + static_cast<size_t>(p) * ints_per_policy(d, stage_capacity) + d.workflows +
+                  d.tasks; // State::route
     for (int t = blockIdx.y * chunk; t < d.tasks && t < (blockIdx.y + 1) * chunk; ++t) {
         int best = -1;
         double best_value = 0.;
@@ -101,6 +104,23 @@ __global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi,
         }
         barrier();
     }
+}
+// The staging heap is drained before every event. Release stages one arrival
+// per root. Finish stages at most its out-degree plus one queued start.
+inline int staging_capacity(Shape d, const int *ii) {
+    const int *first = ii + d.tasks + d.workflows;
+    const int *parents = first + d.workflows + 1;
+    const int *children = parents + d.tasks;
+    int limit = 1;
+    for (int w = 0; w < d.workflows; ++w) {
+        int roots = 0;
+        for (int t = first[w]; t < first[w + 1]; ++t) {
+            roots += parents[t] == 0;
+            limit = std::max(limit, 1 + children[t + 1] - children[t]);
+        }
+        limit = std::max(limit, roots);
+    }
+    return limit;
 }
 // Start expensive programs early to limit the final partially occupied wave.
 inline std::vector<int> policy_order(Shape d, const int *input_i) {
@@ -147,12 +167,13 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
         return "invalid GPU trace dimensions";
     if (workers < 1 || workers > 128)
         return "invalid GPU block width";
+    const int stage_capacity = staging_capacity(d, input_i);
     Buffer<int> ii, wi, flags;
     Buffer<double> xx, wx, values;
     CHECK(ii.allocate(ints_in(d) + 2 * d.policies + d.workflows));
     CHECK(xx.allocate(doubles_in(d, columns)));
-    CHECK(wi.allocate(static_cast<size_t>(d.policies) * ints_per_policy(d)));
-    CHECK(wx.allocate(static_cast<size_t>(d.policies) * doubles_per_policy(d)));
+    CHECK(wi.allocate(static_cast<size_t>(d.policies) * ints_per_policy(d, stage_capacity)));
+    CHECK(wx.allocate(workspace_doubles(d, d.policies, trace_count)));
     CHECK(flags.allocate(d.policies));
     CHECK(values.allocate(d.policies));
     CHECK(FOG_RUNTIME(Memcpy)(ii.ptr, input_i, ints_in(d) * sizeof(int), FOG_RUNTIME(MemcpyHostToDevice)));
@@ -167,7 +188,7 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     std::vector<int> fixed;
     const int *offsets = input_i + ints_in(d) - d.words - 2 * d.policies - 1;
     const int *code = offsets + 2 * d.policies + 1;
-    if (columns >= 96 && d.tasks >= 2048 && d.policies >= 128) {
+    if (columns >= 96 && d.tasks >= 2048 && d.tasks <= 16 * 65535 && d.policies >= 128) {
         for (int p = 0; p < d.policies; ++p) {
             Program program;
             int start = offsets[2 * p + 1], stop = offsets[2 * p + 2];
@@ -185,11 +206,11 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     CHECK(FOG_RUNTIME(EventRecord)(begin.handle));
     if (!fixed.empty()) {
         dim3 grid(fixed.size(), (d.tasks + 15) / 16);
-        static_routes<<<grid, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, columns);
+        static_routes<<<grid, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, columns, stage_capacity);
         CHECK(FOG_RUNTIME(GetLastError)());
     }
     generation<<<d.policies, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, wx.ptr, flags.ptr, values.ptr, columns,
-                                        !fixed.empty());
+                                        !fixed.empty(), trace_count, stage_capacity);
     CHECK(FOG_RUNTIME(GetLastError)());
     CHECK(FOG_RUNTIME(EventRecord)(end.handle));
     CHECK(FOG_RUNTIME(EventSynchronize)(end.handle));
@@ -198,7 +219,7 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     CHECK(FOG_RUNTIME(Memcpy)(scores, values.ptr, d.policies * sizeof(double),
                               FOG_RUNTIME(MemcpyDeviceToHost)));
     for (int p = 0; p < trace_count; ++p) {
-        State memory = state(d, p, wi.ptr, wx.ptr);
+        State memory = state(d, p, wi.ptr, wx.ptr, trace_count, stage_capacity);
         CHECK(FOG_RUNTIME(Memcpy)(routes + static_cast<size_t>(p) * d.tasks, memory.route,
                                   d.tasks * sizeof(int), FOG_RUNTIME(MemcpyDeviceToHost)));
         CHECK(FOG_RUNTIME(Memcpy)(times + static_cast<size_t>(p) * 5 * d.tasks, memory.sent,
@@ -220,7 +241,7 @@ extern "C" const char *full_fitness(Shape d, const int *input_i, const double *i
 
 struct Scenario {
     Shape shape;
-    int columns;
+    int columns, stage_capacity;
     size_t input_i, input_d, work_i, work_d;
 };
 
@@ -238,7 +259,8 @@ __global__ void independent_tests(const Scenario *scenarios, const int *ii, cons
     }
     barrier();
     a.decoded = programs;
-    simulate(0, d, a, state(d, 0, wi + scene.work_i, wx + scene.work_d), scratch, flags + j, scores + j);
+    simulate(0, d, a, state(d, 0, wi + scene.work_i, wx + scene.work_d, 0, scene.stage_capacity), scratch,
+             flags + j, scores + j);
 }
 
 // Each test has its own input, queues and event clock. This batches independent
@@ -254,11 +276,12 @@ extern "C" const char *full_fitness_many(int n, const Shape *shapes, const int *
         const Shape d = shapes[j];
         if (d.policies != 1 || (columns[j] != d.resources && columns[j] != d.resources - d.mobiles + 1))
             return "GPU test batch requires one policy per valid instance";
-        scenes.push_back({d, columns[j], ni, nx, wi_count, wx_count});
+        const int cap = staging_capacity(d, inputs[j]);
+        scenes.push_back({d, columns[j], cap, ni, nx, wi_count, wx_count});
         ni += ints_in(d) + 1 + d.workflows;
         nx += doubles_in(d, columns[j]);
-        wi_count += ints_per_policy(d);
-        wx_count += doubles_per_policy(d);
+        wi_count += ints_per_policy(d, cap);
+        wx_count += workspace_doubles(d, 1, 0);
     }
     Buffer<Scenario> desc;
     Buffer<int> ii, wi, flags;
