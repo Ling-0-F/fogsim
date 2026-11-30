@@ -11,7 +11,7 @@ from time import perf_counter
 from fogsim.training.config import TREES
 from paper import generate
 from . import compact_gp
-from .fitness import attach_programs, device_scores, pack_instance
+from .fitness import attach_programs, calibration_widths, device_scores, pack_instance
 from .protocol import FIXTURES
 from .trainer import encode
 
@@ -38,12 +38,15 @@ def checked_call(packed, expected, lanes, engine):
 def calibrate(dax, out, check_only, engine):
     begin = perf_counter()
     packed, expected = reference_generation(dax)
+    widths = calibration_widths(engine)
     if check_only:
-        checked_call(packed, expected, 64, engine)
+        checks = [width for width in widths if width >= 64 or (engine == "cuda" and width == 32)]
+        for lanes in checks:
+            checked_call(packed, expected, lanes, engine)
         print("All 1,000 GPU fitness values equal the archived Python reference.")
+        print("Checked block widths " + ", ".join(map(str, checks)) + ".")
         return
     out.mkdir(parents=True, exist_ok=False)
-    widths = (1, 4, 8, 16, 32, 64)
     rows = []
     for repeat, order in enumerate((widths, widths, tuple(reversed(widths)), widths[2:] + widths[:2])):
         for lanes in order:
@@ -73,7 +76,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, help="New benchmark output directory")
     mode.add_argument(
-        "--check-only", action="store_true", help="Verify all 1,000 scores with one GPU launch"
+        "--check-only", action="store_true", help="Verify all 1,000 archived scores at the supported training widths"
     )
     args = parser.parse_args()
     calibrate(args.dax, args.out, args.check_only, args.engine)

@@ -1,4 +1,4 @@
-"""Pack a B04 scenario and evaluate independent rule pairs in one GPU launch."""
+"""Pack a B04 scenario and evaluate independent rule pairs on the selected GPU."""
 
 from array import array
 import ctypes as ct
@@ -21,13 +21,17 @@ class Shape(ct.Structure):
     ]
 
 
-def pack_instance(sample):
+def pack_instance(sample, *, compact=True):
     """Keep tasks in B04's workflow order and resources in its numeric priority order."""
     spec = sample.spec
     resources = resource_identities(spec.resources)
     resource_ids = {resource.id: i for i, resource in enumerate(resources)}
     nr, nt, nw = len(resources), sample.tasks, len(spec.workflows)
-    upload, processing, download = (array("d", [0.0]) * (nt * nr) for _ in range(3))
+    nm = sum(r.type == "MOBILE" for r in resources)
+    compact = compact and nm > 1 and all(r.type == "MOBILE" for r in resources[:nm])
+    columns = nr - nm + 1 if compact else nr
+    slot_ids = ({r.id: i + 1 for i, r in enumerate(resources[nm:])} if compact else resource_ids)
+    upload, processing, download = (array("d", [0.0]) * (nt * columns) for _ in range(3))
     workflow, owners, first, releases = [], [], [0], []
     parents = [0] * nt
     children = [[] for _ in range(nt)]
@@ -36,15 +40,25 @@ def pack_instance(sample):
             raise ValueError("Expected contiguous B04 workflow IDs")
         owners.append(resource_ids[item.owner_device_id])
         releases.append(item.release_time)
+        if compact:
+            slot_ids[item.owner_device_id] = 0
         task_ids = {}
         for task in item.tasks:
             task_ids[task.id] = t = len(workflow)
             workflow.append(wi)
             for option in task.options:
-                cell = t * nr + resource_ids[option.resource_id]
+                slot = slot_ids.get(option.resource_id)
+                if slot is None and compact:
+                    # General B04 inputs can allow computing on a peer mobile.
+                    return pack_instance(sample, compact=False)
+                if slot is None:
+                    raise KeyError(option.resource_id)
+                cell = t * columns + slot
                 upload[cell] = option.upload_time
                 processing[cell] = option.processing_time
                 download[cell] = option.download_time
+        if compact:
+            del slot_ids[item.owner_device_id]
         for parent, child in item.dependencies:
             children[task_ids[parent]].append(task_ids[child])
             parents[task_ids[child]] += 1
@@ -59,10 +73,56 @@ def pack_instance(sample):
     floats = array("d", releases)
     for block in (upload, processing, download):
         floats.extend(block)
-    shape = Shape(nt, nr, nw, sum(r.type == "MOBILE" for r in resources), len(edges), sample.warmup, 0, 0)
+    shape = Shape(nt, nr, nw, nm, len(edges), sample.warmup, 0, 0)
     if ints.itemsize != 4 or floats.itemsize != 8:
         raise RuntimeError("The GPU ABI requires 32-bit integers and binary64 values")
     return shape, ints, floats
+
+
+def pack_draws(draws, inactive_mobiles=0):
+    """Pack paper.draw_workload directly. Optional idle mobile slots preserve physical IDs in scaling tests."""
+    import numpy as np
+
+    warmup, resources, rates, links, workflows = draws
+    resource_ids = {r.id: i for i, r in enumerate(resources)}
+    servers = tuple(links)
+    devices = len(resources) - len(servers) + inactive_mobiles
+    columns = 1 + len(servers)
+    count = sum(len(rows) for _, _, _, _, rows in workflows)
+    shape = Shape(count, devices + len(servers), len(workflows), devices, 0, warmup, 0, 0)
+    data = array("d", [0.0]) * (len(workflows) + 3 * count * columns)
+    view = np.frombuffer(data, dtype=np.float64)
+    upload, processing, download = view[len(workflows):].reshape(3, count, columns)
+    up, down = np.asarray([links[r] for r in servers], dtype=np.float64).T
+    speeds = np.asarray([rates[r] for r in servers], dtype=np.float64)
+    workflow, owners, first, parents, offsets, children = array("i"), [], [0], [], [0], []
+    for wid, owner, release, dag, rows in workflows:
+        start = first[-1]
+        stop = start + len(rows)
+        first.append(stop)
+        workflow.extend([wid] * len(rows))
+        owners.append(resource_ids[owner])
+        view[wid] = release
+        work, tx, rx = np.asarray(rows, dtype=np.float64).T
+        np.divide(work, rates[owner], out=processing[start:stop, 0])
+        np.divide(work[:, None], speeds, out=processing[start:stop, 1:])
+        np.divide(tx[:, None], up, out=upload[start:stop, 1:])
+        np.divide(rx[:, None], down, out=download[start:stop, 1:])
+        task_ids = {task.xml_id: i for i, task in enumerate(dag.tasks)}
+        degrees = [0] * len(rows)
+        successors = [[] for _ in rows]
+        for parent, child in dag.dependencies:
+            j = task_ids[child]
+            successors[task_ids[parent]].append(start + j)
+            degrees[j] += 1
+        parents.extend(degrees)
+        for group in successors:
+            children.extend(sorted(group))
+            offsets.append(len(children))
+    shape.edges = len(children)
+    for values in (owners, first, parents, offsets, children, range(devices), range(len(servers))):
+        workflow.extend(values)
+    return shape, workflow, data
 
 
 def attach_programs(instance, pairs, encode):
@@ -88,15 +148,15 @@ def attach_programs(instance, pairs, encode):
 
 
 @lru_cache(maxsize=1)
-def native_function(path):
+def _native_functions(path):
     try:
         library = ct.CDLL(path)
     except OSError as exc:
         raise RuntimeError(
             f"Cannot load {path}. Build the selected library as described in reproduction/gpu/README.md"
         ) from exc
-    fn = library.full_fitness
-    fn.argtypes = [
+    dense = library.full_fitness
+    dense.argtypes = [
         Shape,
         INT_PTR,
         DOUBLE_PTR,
@@ -108,18 +168,80 @@ def native_function(path):
         ct.c_int,
         ct.POINTER(ct.c_float),
     ]
-    fn.restype = ct.c_char_p
-    return fn
+    dense.restype = ct.c_char_p
+    compact = getattr(library, "full_fitness_v2", None)
+    if compact is not None:
+        compact.argtypes = [*dense.argtypes, ct.c_int]
+        compact.restype = ct.c_char_p
+    many = getattr(library, "full_fitness_many", None)
+    if many is not None:
+        many.argtypes = [ct.c_int, ct.POINTER(Shape), INT_PTR, ct.POINTER(INT_PTR), ct.POINTER(DOUBLE_PTR),
+                         INT_PTR, DOUBLE_PTR, ct.c_int, ct.POINTER(ct.c_float)]
+        many.restype = ct.c_char_p
+    return dense, compact, many
+
+
+def native_function(path):
+    """Return the original dense C entry point for callers that prepare their own arrays."""
+    return _native_functions(path)[0]
+
+
+def dense_options(shape, ints, floats, columns):
+    """Expand owner-plus-server rows for an older native library with the dense ABI."""
+    if columns == shape.resources:
+        return floats
+    import numpy as np
+
+    size = shape.workflows + 3 * shape.tasks * shape.resources
+    data = array("d", [0.0]) * (size + shape.words)
+    packed = np.frombuffer(floats, dtype=np.float64)
+    expanded = np.frombuffer(data, dtype=np.float64)
+    expanded[:shape.workflows] = packed[:shape.workflows]
+    expanded[size:] = packed[len(packed) - shape.words:]
+    source = packed[shape.workflows:len(packed) - shape.words].reshape(3, shape.tasks, columns)
+    target = expanded[shape.workflows:size].reshape(3, shape.tasks, shape.resources)
+    index = np.frombuffer(ints, dtype=np.int32)
+    owners = index[shape.tasks:shape.tasks + shape.workflows][index[:shape.tasks]]
+    target[:, np.arange(shape.tasks), owners] = source[:, :, 0]
+    target[:, :, shape.mobiles:] = source[:, :, 1:]
+    return data
+
+
+def selected_library(engine):
+    if engine not in ("cuda", "musa"):
+        raise ValueError(f"Unrecognized GPU engine {engine}")
+    return os.environ.get(
+        f"FOGSIM_{engine.upper()}_LIBRARY", str(Path(__file__).with_name(f"libfogsim_{engine}.so"))
+    )
+
+
+def calibration_widths(engine):
+    """Include wider blocks when the loaded backend implements the new native interface."""
+    widths = (1, 4, 8, 16, 32, 64)
+    _, _, many = _native_functions(selected_library(engine))
+    return (*widths, 128) if many is not None else widths
+
+
+def option_columns(shape, floats):
+    columns, extra = divmod(len(floats) - shape.workflows - shape.words, 3 * shape.tasks)
+    if extra or columns not in (shape.resources, shape.resources - shape.mobiles + 1):
+        raise ValueError("Inconsistent GPU option dimensions")
+    return columns
 
 
 def device_scores(packed, lanes, engine):
     shape, ints, floats = packed
-    if engine not in ("cuda", "musa"):
-        raise ValueError(f"Unrecognized GPU engine {engine}")
-    library = os.environ.get(
-        f"FOGSIM_{engine.upper()}_LIBRARY", str(Path(__file__).with_name(f"libfogsim_{engine}.so"))
-    )
-    fn = native_function(library)
+    legacy, compact, _ = _native_functions(selected_library(engine))
+    columns = option_columns(shape, floats)
+    options = ()
+    if compact is not None:
+        fn = compact
+        options = (columns,)
+    else:
+        fn = legacy
+        floats = dense_options(shape, ints, floats, columns)
+    if lanes is None:
+        lanes = 128 if engine == "musa" and compact is not None else 64
     status = (ct.c_int * shape.policies)()
     scores = (ct.c_double * shape.policies)()
     kernel_ms = ct.c_float()
@@ -135,6 +257,7 @@ def device_scores(packed, lanes, engine):
         None,
         lanes,
         ct.byref(kernel_ms),
+        *options,
     )
     wall = perf_counter() - begin
     if error:
@@ -143,3 +266,32 @@ def device_scores(packed, lanes, engine):
     if any(count != expected for count in status):
         raise RuntimeError(f"Incomplete {engine} simulation, expected {expected} events per rule pair")
     return list(scores), dict(kernel_ms=kernel_ms.value, call_wall_s=wall)
+
+
+def device_test_scores(cases, lanes, engine):
+    """Evaluate one selected pair on a batch of independent test streams."""
+    _, _, fn = _native_functions(selected_library(engine))
+    if fn is None:
+        values, kernel, wall = [], 0.0, 0.0
+        for case in cases:
+            scores, timing = device_scores(case, lanes, engine)
+            values.append(scores[0])
+            kernel += timing["kernel_ms"]
+            wall += timing["call_wall_s"]
+        return values, kernel, wall
+
+    n = len(cases)
+    shapes = (Shape * n)(*(case[0] for case in cases))
+    columns = (ct.c_int * n)(*(option_columns(shape, data) for shape, _, data in cases))
+    inputs = (INT_PTR * n)(*(ct.cast(data.buffer_info()[0], INT_PTR) for _, data, _ in cases))
+    options = (DOUBLE_PTR * n)(*(ct.cast(data.buffer_info()[0], DOUBLE_PTR) for _, _, data in cases))
+    status, scores, kernel = (ct.c_int * n)(), (ct.c_double * n)(), ct.c_float()
+    width = lanes if lanes is not None else (128 if engine == "musa" else 64)
+    begin = perf_counter()
+    error = fn(n, shapes, columns, inputs, options, status, scores, width, ct.byref(kernel))
+    wall = perf_counter() - begin
+    if error:
+        raise RuntimeError(error.decode())
+    if any(count != 3 * shape.tasks + shape.workflows for count, shape in zip(status, shapes)):
+        raise RuntimeError(f"Incomplete {engine} test batch")
+    return list(scores), kernel.value, wall

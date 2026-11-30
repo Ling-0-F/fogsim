@@ -98,8 +98,12 @@ def run_trial(job, backend=PythonBackend):
     with prefix.with_suffix(".csv").open("x", newline="") as f:
         writer = csv.DictWriter(f, fieldnames="scale devices trial seed method makespan workflows measured tasks events".split())
         writer.writeheader()
-        for seed in range(90000, 90030):
-            metrics = backend.test(backend.sample(root, scale, devices, seed), selected)
+        seeds = range(90000, 90030)
+        if hasattr(backend, "test_streams"):
+            results = backend.test_streams(root, scale, devices, seeds, selected)
+        else:
+            results = ((seed, backend.test(backend.sample(root, scale, devices, seed), selected)) for seed in seeds)
+        for seed, metrics in results:
             writer.writerow(dict(scale=scale, devices=devices, trial=trial+1, seed=seed, method="MTGP", **metrics))
             gc.collect()
     return prefix.name
@@ -111,18 +115,20 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--engine", choices=("python", "cuda", "musa"), default="python")
-    p.add_argument("--lanes", type=int, default=64, help="GPU threads per rule pair (1 to 64)")
+    p.add_argument("--lanes", type=int, help="GPU threads per rule pair (1 to 128); defaults to the backend width")
     p.add_argument("--first-trial", type=int, default=1, help="First one-based trial in the selected profile")
     p.add_argument("--trial-count", type=int, help="Run this many consecutive trials")
     p.add_argument("--profile", choices=("pilot", "long", "paper"), default="pilot")
     p.add_argument("--scales", choices=SCALES, nargs="+", default=list(SCALES))
-    p.add_argument("--devices", type=int, choices=(1, 2, 3), nargs="+", default=(1, 2, 3))
+    p.add_argument("--devices", type=int, nargs="+", default=(1, 2, 3), help="Positive mobile counts (paper scenarios use 1, 2, 3)")
     args = p.parse_args()
     profiles = {"pilot": (8, 3, 1, 3), "long": (32, 51, 2, 3), "paper": (1000, 51, 10, 30)}
     pop, gens, elites, trials = profiles[args.profile]
     last = trials if args.trial_count is None else args.first_trial + args.trial_count - 1
-    if not 1 <= args.first_trial <= last <= trials or args.workers < 1 or not 1 <= args.lanes <= 64:
-        p.error("Check the trial range, positive worker count and GPU block width (1 to 64)")
+    if not 1 <= args.first_trial <= last <= trials or args.workers < 1:
+        p.error("Check the trial range and positive worker count")
+    if any(n < 1 for n in args.devices) or (args.lanes is not None and not 1 <= args.lanes <= 128):
+        p.error("Check the positive mobile count and GPU block width (1 to 128)")
     worker = run_trial
     context = multiprocessing.get_context()
     if args.engine != "python":

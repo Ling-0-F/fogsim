@@ -6,16 +6,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from paper import generate
+from paper import draw_workload
 from . import compact_gp
-from .fitness import attach_programs, device_scores, pack_instance
+from .fitness import attach_programs, device_scores, device_test_scores, pack_draws
 
 
 def prepare(root, scale, devices, seed):
     begin = perf_counter()
-    sample = generate(root, scale, devices, seed)
+    draws = draw_workload(root, scale, devices, seed)
     generated = perf_counter()
-    return pack_instance(sample), generated - begin, perf_counter() - generated
+    return pack_draws(draws), generated - begin, perf_counter() - generated
 
 
 def encode(tree):
@@ -84,6 +84,38 @@ class GpuBackend:
             tasks=shape.tasks,
             events=shape.workflows + 3 * shape.tasks,
         )
+
+    def test_streams(self, root, scale, devices, seeds, pair):
+        batch, target_bytes = [], 64 * 1024 * 1024
+        size = 0
+
+        def evaluate_batch():
+            values, kernel, wall = device_test_scores([row[1] for row in batch], self.lanes, self.engine)
+            for j, ((seed, case, encoding), value) in enumerate(zip(batch, values, strict=True)):
+                shape = case[0]
+                # Record the batch's shared cost once in the existing per-stream timing columns.
+                stats = dict(unique=1, tasks=shape.tasks, encoding_s=encoding,
+                             kernel_ms=kernel if j==0 else 0., call_wall_s=wall if j==0 else 0.)
+                index = len(self.batches["test"])
+                if self.observer:
+                    self.observer("test", index, dict(stats, program_words=shape.words))
+                self.batches["test"].append(dict(stats, shared_batch_size=len(batch), shared_batch_index=j))
+                yield seed, dict(makespan=value, workflows=shape.workflows, measured=shape.workflows-shape.warmup,
+                                 tasks=shape.tasks, events=shape.workflows+3*shape.tasks)
+        for seed in seeds:
+            instance = self.sample(root, scale, devices, seed)
+            begin = perf_counter()
+            case = attach_programs(instance, [pair], encode)
+            encoding = perf_counter()-begin
+            byte_count = len(case[1])*case[1].itemsize + len(case[2])*case[2].itemsize
+            if batch and size+byte_count > target_bytes:
+                yield from evaluate_batch()
+                batch.clear()
+                size = 0
+            batch.append((seed, case, encoding))
+            size += byte_count
+        if batch:
+            yield from evaluate_batch()
 
 
 def measure_trial(job, lanes, engine, observer=None):

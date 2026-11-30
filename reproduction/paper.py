@@ -45,7 +45,8 @@ class Sample:
     workloads: dict
 
 
-def generate(root, scale, devices, seed):
+def draw_workload(root, scale, devices, seed):
+    """Draw the B04 stream once, retaining the original RNG call order for every backend."""
     warmup, recorded, servers, types = SCALES[scale]
     rng = random.Random(seed)
     mobiles = [ResourceSpec(f"M{i}", "MOBILE") for i in range(devices)]
@@ -60,16 +61,24 @@ def generate(root, scale, devices, seed):
             links[rid] = (1024, 1024) if kind == "EDGE" else (bandwidth(rng.random()), bandwidth(rng.random()))
     arrivals = [(rng.expovariate(.01), m.id) for m in mobiles]
     heapq.heapify(arrivals)
-    workflows, workloads = [], {}
+    workflows = []
     for wid in range(warmup + recorded):
         release, owner = heapq.heappop(arrivals)
         heapq.heappush(arrivals, (release + rng.expovariate(.01), owner))
         dag = template(root, rng.randrange(types))
+        rows = [(rng.uniform(5000, 15000), rng.randint(5220, 20680), rng.randint(5220, 20680))
+                for _ in dag.tasks]
+        workflows.append((wid, owner, release, dag, rows))
+    return warmup, resources, rates, links, workflows
+
+
+def generate(root, scale, devices, seed):
+    warmup, resources, rates, links, draws = draw_workload(root, scale, devices, seed)
+    workflows, workloads = [], {}
+    for wid, owner, release, dag, rows in draws:
         tasks = []
-        for task in dag.tasks:
-            work = rng.uniform(5000, 15000)
+        for task, (work, upload, download) in zip(dag.tasks, rows, strict=True):
             workloads[wid, task.xml_id] = work
-            upload, download = rng.randint(5220, 20680), rng.randint(5220, 20680)
             options = [OptionSpec(owner, 0., work / rates[owner], 0.)]
             options.extend(OptionSpec(rid, upload / up, work / rates[rid], download / down)
                            for rid, (up, down) in links.items())
