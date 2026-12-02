@@ -1,0 +1,66 @@
+{
+  "upstream_commit": "ee58955842ca18874e05f7331fc2073aca00acce",
+  "policy": {
+    "mode": "slack",
+    "probes": 8,
+    "share_horizon": true,
+    "feedback": true,
+    "announce": true,
+    "scarcity": 2.0,
+    "explore": true,
+    "rtt": 0.0,
+    "fifo": false
+  },
+  "policy_freeze_private_commit": "e27c360",
+  "evaluated_methods": [
+    "slack",
+    "earliest",
+    "lsq",
+    "sender",
+    "local-horizon",
+    "no-scarcity",
+    "no-residual",
+    "no-notice",
+    "rtt-50ms",
+    "rtt-1s"
+  ],
+  "training_trials": 30,
+  "training_population": 1000,
+  "training_generations": 51,
+  "validation_seeds": [
+    80000,
+    80001,
+    80002
+  ],
+  "public_seeds": [
+    90000,
+    90029
+  ],
+  "independent_seeds": [
+    190000,
+    190029
+  ],
+  "source_ast_sha256": {
+    "batch.py": "b8721ea7c1f10955e1846b0b504eb49ff3a1086d2f9f1bd9a858b42bbf4e9323",
+    "policy.py": "bfb81367602316390ca2c9647093db7a838e768e890b55a864afa57b8a55c6a2",
+    "simulator.py": "45cc1a6c54eb8e7f2e75b1da91a77d5b5194c2eaa895f2a03e04c11f4251384b",
+    "workload.py": "623a8d1bed0630b0a05d7ce914e17eeffcb9117a0e690596e8b94fc0dd7f9899"
+  },
+  "python": "3.12.3",
+  "numpy": "2.5.5",
+  "scipy": "1.18.1",
+  "ortools": "9.15.6755",
+  "gpu": "MTT S4000, MUSA 5.2, 128 lanes, 4 training workers",
+  "gpu_reference": "1,000 reference fitness scores matched at 64 and 128 lanes",
+  "jdk": "Temurin 17.0.16+8",
+  "b04_regression_tests": 5956,
+  "shipped_source_ast_sha256": {
+    "batch.py": "a804584d6c7d8f1b7f213235c52ab1d62fb87216d0612dd893d5ff8a2749a176",
+    "policy.py": "ffd8a5b89af77f1320eb5b7eb9fb2e18d687a81beff3a58bdc4f2d6091b39628",
+    "simulator.py": "b3e04bf523dce419ffffce7432133bbb1b5fdcc9b46cae9f2bc7a44d35a6bbd3",
+    "workload.py": "623a8d1bed0630b0a05d7ce914e17eeffcb9117a0e690596e8b94fc0dd7f9899"
+  },
+  "rtt_review": "Post-freeze causal correction for the two supplementary nonzero-RTT variants. Responses become visible to an owner only on reply, and local intervening confirmations are accounted for. All zero-RTT methods and primary task trajectories match the preregistered implementation.",
+  "focused_protocol_tests": 23,
+  "precision_review": "The matrix engine reproduces the B04 rejection when a positive execution duration vanishes at the absolute binary64 clock. All 5,400 experiment rows (excluding timing) and all 540 primary task histories were rechecked on the shipped version."
+}

@@ -6,6 +6,8 @@
 
 随机搜索对照已从 [3 个探索种子](RANDOM-SEARCH.md) 扩展到 [30 个新种子的 CPU 集群复核](seed-extension/README.md)。
 
+同一 B04 场景也支持无需离线训练的分布式路由，可在 `run_baselines.py` 中指定 `--methods SlackRouting`，在 MTT 上增加 `--engine musa` 即可批量运行。[路由协议与复现命令](distributed/README.md) · [满预算对照与最优性证书](distributed/RESULTS.md)
+
 Small 单设备的 MTGP 已在 NVIDIA CUDA 和摩尔线程 MUSA 上分别完成表 VI 的 1,000 个体 × 51 代 × 30 次独立演化，含验证和测试。同卡比较中，Tesla T4 从 5 分 24.04 秒降到 3 分 46.27 秒，MTT S4000 从 17 分 55.36 秒降到 9 分 35.50 秒。两个设备上的两版逐试次输出均与历史结果一致。早期 RTX 3080 Ti 的相同预算记录为 2 分 40.53 秒。[GPU 耗时曲线与逐例结果](gpu/README.md)
 
 ## 表 VII 的实测结果

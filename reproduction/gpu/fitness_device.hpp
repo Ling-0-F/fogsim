@@ -34,7 +34,7 @@ struct Event {
 
 __global__ void generation(Shape d, const int *input_i, const double *input_d, int *work_i, double *work_d,
                            int *status, double *scores, int columns, bool precompute, int trace_count,
-                           int stage_capacity) {
+                           int stage_capacity, const int *ranks) {
     int p = input_i[ints_in(d) + blockIdx.x];
     __shared__ Scratch scratch;
     __shared__ Program programs[2];
@@ -47,15 +47,17 @@ __global__ void generation(Shape d, const int *input_i, const double *input_d, i
     }
     barrier();
     a.decoded = programs;
+    a.option_ranks = ranks;
     simulate(p, d, a, state(d, p, work_i, work_d, trace_count, stage_capacity), scratch, status, scores);
 }
 
 // Candidate scores with only PT/UT/DT are independent of event history.
 __global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi, int cols,
-                              int stage_capacity) {
+                              int stage_capacity, const int *ranks) {
     constexpr int chunk = 16;
     const int p = ii[ints_in(d) + d.policies + d.workflows + blockIdx.x];
     Input a = input(d, ii, xx, cols);
+    a.option_ranks = ranks;
     const int program = 2 * p + 1;
     __shared__ Program compiled;
     __shared__ int picks[128];
@@ -83,7 +85,7 @@ __global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi,
             }
             double x = values[compiled.result];
             int cmp = compare_double(x, best_value);
-            if (best < 0 || cmp < 0 || (cmp == 0 && r < best)) {
+            if (best < 0 || cmp < 0 || (cmp == 0 && earlier_option(t, r, best, d, a))) {
                 best = r;
                 best_value = x;
             }
@@ -95,7 +97,7 @@ __global__ void static_routes(Shape d, const int *ii, const double *xx, int *wi,
             for (int i = 1; i < lanes(); ++i) {
                 int r = picks[i];
                 int cmp = compare_double(scores[i], best_value);
-                if (r >= 0 && (best < 0 || cmp < 0 || (cmp == 0 && r < best))) {
+                if (r >= 0 && (best < 0 || cmp < 0 || (cmp == 0 && earlier_option(t, r, best, d, a)))) {
                     best = r;
                     best_value = scores[i];
                 }
@@ -158,9 +160,9 @@ inline std::vector<int> release_heap(Shape d, const int *owners, const double *r
     }
     return heap;
 }
-extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double *input_d, int *status,
+extern "C" const char *full_fitness_ranked(Shape d, const int *input_i, const double *input_d, int *status,
                                        double *scores, int trace_count, int *routes, double *times,
-                                       int workers, float *kernel_ms, int columns) try {
+                                       int workers, float *kernel_ms, int columns, const int *ranks) try {
     if (columns != d.resources && columns != d.resources - d.mobiles + 1)
         return "invalid option column count";
     if (trace_count < 0 || trace_count > d.policies)
@@ -168,7 +170,12 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     if (workers < 1 || workers > 128)
         return "invalid GPU block width";
     const int stage_capacity = staging_capacity(d, input_i);
-    Buffer<int> ii, wi, flags;
+    Buffer<int> ii, wi, flags, rank_table;
+    if (ranks) {
+        size_t cells = static_cast<size_t>(d.tasks) * columns;
+        CHECK(rank_table.allocate(cells));
+        CHECK(FOG_RUNTIME(Memcpy)(rank_table.ptr, ranks, cells * sizeof(int), FOG_RUNTIME(MemcpyHostToDevice)));
+    }
     Buffer<double> xx, wx, values;
     CHECK(ii.allocate(ints_in(d) + 2 * d.policies + d.workflows));
     CHECK(xx.allocate(doubles_in(d, columns)));
@@ -206,11 +213,11 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     CHECK(FOG_RUNTIME(EventRecord)(begin.handle));
     if (!fixed.empty()) {
         dim3 grid(fixed.size(), (d.tasks + 15) / 16);
-        static_routes<<<grid, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, columns, stage_capacity);
+        static_routes<<<grid, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, columns, stage_capacity, rank_table.ptr);
         CHECK(FOG_RUNTIME(GetLastError)());
     }
     generation<<<d.policies, workers>>>(d, ii.ptr, xx.ptr, wi.ptr, wx.ptr, flags.ptr, values.ptr, columns,
-                                        !fixed.empty(), trace_count, stage_capacity);
+                                        !fixed.empty(), trace_count, stage_capacity, rank_table.ptr);
     CHECK(FOG_RUNTIME(GetLastError)());
     CHECK(FOG_RUNTIME(EventRecord)(end.handle));
     CHECK(FOG_RUNTIME(EventSynchronize)(end.handle));
@@ -230,6 +237,13 @@ extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double
     return "insufficient host memory for GPU input preparation";
 } catch (const std::length_error &) {
     return "GPU input dimensions exceed the host allocation limit";
+}
+
+extern "C" const char *full_fitness_v2(Shape d, const int *input_i, const double *input_d, int *status,
+                                       double *scores, int trace_count, int *routes, double *times,
+                                       int workers, float *kernel_ms, int columns) {
+    return full_fitness_ranked(d, input_i, input_d, status, scores, trace_count, routes, times, workers,
+                               kernel_ms, columns, nullptr);
 }
 
 extern "C" const char *full_fitness(Shape d, const int *input_i, const double *input_d, int *status,
@@ -325,3 +339,5 @@ extern "C" const char *full_fitness_many(int n, const Shape *shapes, const int *
 } catch (const std::length_error &) {
     return "GPU test batch exceeds the host allocation limit";
 }
+
+#include "slack_device.hpp"

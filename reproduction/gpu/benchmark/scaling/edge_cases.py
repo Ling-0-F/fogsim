@@ -7,7 +7,6 @@ from pathlib import Path
 
 from fogsim.instances.spec import InstanceSpec, OptionSpec, ResourceSpec, TaskSpec, WorkflowSpec
 from paper import Sample
-from bench import Variant, digest
 
 
 def scenario(peer):
@@ -37,8 +36,20 @@ def packed(var, sample):
 
 
 def main(root, target, out="edge-cases.csv", engine="musa"):
+    if __package__:
+        from .bench import Variant, digest
+    else:
+        from bench import Variant, digest
+
     base = Variant(root, "base:base:base:32")
     new = Variant(root, "optimized:opt:" + target + ":128")
+    # Old snapshots intentionally lack the task option-order field. On peer inputs
+    # compare each implementation with its own scalar run and check the new one against B04.
+    ranked = hasattr(new.library, "full_fitness_ranked")
+    if ranked:
+        from gpu.verify_boundaries import verify
+        os.environ[f"FOGSIM_{engine.upper()}_LIBRARY"] = new.library_path
+        verify(engine)
     with (root/"results"/out).open("x",newline="") as f:
         writer = csv.writer(f,lineterminator="\n")
         writer.writerow("peer_mobile variant lanes policies events_per_policy score_sha256 routes_timestamps_sha256".split())
@@ -48,15 +59,29 @@ def main(root, target, out="edge-cases.csv", engine="musa"):
             _,_,scores,traces = base.run(ref,ref[0].policies,2,2)
             for var, widths in ((base,(1,32,64)),(new,(1,3,17,32,63,64,93,127,128))):
                 data = packed(var,sample)
+                expected = (scores, traces)
+                if peer and ranked and var is new:
+                    var.lanes = 1
+                    _, _, scalar_scores, scalar_trace = var.run(data, data[0].policies, 2, 2)
+                    expected = scalar_scores, scalar_trace
                 for width in widths:
                     var.lanes = width
                     _,_,h,t = var.run(data,data[0].policies,2,2)
-                    assert (h,t)==(scores,traces), (peer,var.name,width)
+                    assert (h,t)==expected, (peer,var.name,width)
                     writer.writerow([int(peer),var.name,width,data[0].policies,3*data[0].tasks+data[0].workflows,h,t])
             for count in (1,4,8):
                 _,_,h1,t1=base.run(ref,count,2,2)
                 _,_,h2,t2=new.run(packed(new,sample),count,2,2)
-                assert (h1,t1)==(h2,t2)
+                if peer and ranked:
+                    new.lanes = 1
+                    _, _, scalar_scores, scalar_trace = new.run(packed(new,sample),count,2,2)
+                    assert (h2,t2) == (scalar_scores,scalar_trace)
+                else:
+                    assert (h1,t1)==(h2,t2)
+            if ranked and peer:
+                # A pre-rank raw ABI cannot represent per-task order. Exercise the
+                # cross-version pairs on representable inputs in the other iteration.
+                continue
             # The new Python adapter can use an old dense library, and old Python can call the new dense entry.
             for module, path, data in ((new.module,"base",packed(new,sample)),(base.module,target,ref)):
                 os.environ[f"FOGSIM_{engine.upper()}_LIBRARY"] = str(root/"lib"/(path+".so"))

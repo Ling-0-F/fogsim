@@ -56,7 +56,8 @@ class Variant:
         self.lanes = int(lanes)
         self.module = load_packer(root, packer)
         self.paper = load_paper(root, packer) if (root / packer / "reproduction/paper.py").exists() else None
-        self.library = ct.CDLL(str(root / "lib" / (lib + ".so")))
+        self.library_path = str(root / "lib" / (lib + ".so"))
+        self.library = ct.CDLL(self.library_path)
         m = self.module
         self.compact = hasattr(self.library, "full_fitness_v2")
         self.fn = self.library.full_fitness_v2 if self.compact else self.library.full_fitness
@@ -95,12 +96,18 @@ class Variant:
         kernel = ct.c_float()
         args = [shape, ct.cast(ints.buffer_info()[0], m.INT_PTR), ct.cast(floats.buffer_info()[0], m.DOUBLE_PTR),
                 status, scores, trace_count, routes, times, self.lanes, ct.byref(kernel)]
+        fn = self.fn
         if self.compact:
             cells, remainder = divmod(len(floats) - shape.workflows - shape.words, 3 * shape.tasks)
             assert not remainder
             args.append(cells)
+            if hasattr(m, "option_ranks"):
+                ranks = m.option_ranks(shape, ints, cells)
+                if ranks is not None:
+                    fn = m.ranked_function(self.library_path)
+                    args.append(ranks)
         begin = perf_counter()
-        error = self.fn(*args)
+        error = fn(*args)
         call = perf_counter() - begin
         if error:
             raise RuntimeError(error.decode())

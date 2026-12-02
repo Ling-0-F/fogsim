@@ -1,0 +1,154 @@
+{
+  "device": "MTT S4000 (48 GiB)",
+  "toolkit": "MUSA 5.2.0",
+  "cpu": "Intel Xeon Gold 6430",
+  "python": "3.10.8",
+  "numpy": "2.2.6",
+  "scipy": "1.15.3",
+  "threads_per_block": 32,
+  "blas_threads": 1,
+  "validation": {
+    "engine": "musa",
+    "lanes": 32,
+    "batch_size": 24,
+    "fixed_cases": 11,
+    "streams": 540,
+    "tasks": 1270120,
+    "events": 3837360
+  },
+  "mtgp_regression": {
+    "reference_fitness_count": 1000,
+    "reference_block_widths": [
+      64,
+      128
+    ],
+    "general_input_block_widths": [
+      1,
+      17,
+      32,
+      128
+    ],
+    "archived_peer_fixture_makespan": 11,
+    "cross_mobile_finish_makespan": 5,
+    "nonchronological_warmup_makespan": 9,
+    "precomputed_equal_routes_checked": 2048
+  },
+  "simulation": {
+    "methods": [
+      "single-process NumPy",
+      "MUSA batch including packing and transfers"
+    ],
+    "first_seed": 90000,
+    "data_generation_and_certificate": "excluded",
+    "trials": [
+      {
+        "scale": "small",
+        "devices": 1,
+        "seeds": 24,
+        "lanes": 32,
+        "cpu_s": [
+          3.0941136688925326,
+          3.053607590030879,
+          3.078054699115455
+        ],
+        "gpu_s": [
+          0.612624928355217,
+          0.5834852792322636,
+          0.5943596079014242
+        ],
+        "kernel_s": [
+          0.513119140625,
+          0.5129588623046875,
+          0.5129246826171875
+        ],
+        "speedup": 5.178775034837087
+      },
+      {
+        "scale": "medium",
+        "devices": 2,
+        "seeds": 24,
+        "lanes": 32,
+        "cpu_s": [
+          6.583475366700441,
+          6.5232765367254615,
+          6.570182576775551
+        ],
+        "gpu_s": [
+          1.709175519645214,
+          1.6725691379979253,
+          1.6848273831419647
+        ],
+        "kernel_s": [
+          1.4399862060546875,
+          1.439964111328125,
+          1.440048095703125
+        ],
+        "speedup": 3.899617635916559
+      },
+      {
+        "scale": "large",
+        "devices": 3,
+        "seeds": 24,
+        "lanes": 32,
+        "cpu_s": [
+          17.642877659294754,
+          17.891930679325014,
+          17.83299371879548
+        ],
+        "gpu_s": [
+          7.132297812961042,
+          7.092164373025298,
+          7.1362035777419806
+        ],
+        "kernel_s": [
+          6.2532734375,
+          6.25326318359375,
+          6.25324755859375
+        ],
+        "speedup": 2.500315352282232
+      }
+    ]
+  },
+  "whole_command": {
+    "module": "distributed.evaluate run",
+    "first_seed": 90000,
+    "method": "slack",
+    "outputs_matched_except_wall_seconds": true,
+    "nine_scenes_eight_seeds": {
+      "cpu": [
+        8.081287716981024,
+        8.030551315750927,
+        8.044347962364554
+      ],
+      "musa": [
+        12.16885126568377,
+        12.052268709987402,
+        12.226481867022812
+      ],
+      "cpu_workers": 4,
+      "streams": 72,
+      "scenarios": 9,
+      "batch_size": 24,
+      "speedup": 0.6610605871278632
+    },
+    "large_three_devices": {
+      "cpu": [
+        20.27085795905441,
+        20.056302771903574,
+        19.886375095229596
+      ],
+      "musa": [
+        17.419230246916413,
+        17.41488045686856,
+        17.421191356144845
+      ],
+      "cpu_workers": 4,
+      "streams": 96,
+      "scenarios": 1,
+      "scale": "large",
+      "devices": 3,
+      "batch_size": 96,
+      "speedup": 1.1513885796103982
+    }
+  }
+}
