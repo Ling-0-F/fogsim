@@ -208,6 +208,15 @@ def run_kernel(sample, method, pair=None):
 
 
 def simulate_sample(sample, method, pair=None):
+    if method == "SlackRouting":
+        from distributed.simulator import simulate
+        from distributed.workload import from_spec
+
+        stream = from_spec(sample.spec, sample.warmup)
+        result = simulate(stream)
+        return dict(makespan=result.makespan, workflows=len(stream.jobs),
+                    measured=len(stream.jobs) - stream.warmup, tasks=result.tasks,
+                    events=result.events)
     result = run_kernel(sample, method, pair)
     records = [w for w in result.workflow_records if w["workflow_id"] >= sample.warmup]
     return dict(makespan=max(w["completion_time"] for w in records) - min(w["release_time"] for w in records),

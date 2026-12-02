@@ -33,6 +33,7 @@ def pack_instance(sample, *, compact=True):
     slot_ids = ({r.id: i + 1 for i, r in enumerate(resources[nm:])} if compact else resource_ids)
     upload, processing, download = (array("d", [0.0]) * (nt * columns) for _ in range(3))
     workflow, owners, first, releases = [], [], [0], []
+    ranks = None
     parents = [0] * nt
     children = [[] for _ in range(nt)]
     for wi, item in enumerate(spec.workflows):
@@ -46,6 +47,8 @@ def pack_instance(sample, *, compact=True):
         for task in item.tasks:
             task_ids[task.id] = t = len(workflow)
             workflow.append(wi)
+            previous = -1
+            ordered = True
             for option in task.options:
                 slot = slot_ids.get(option.resource_id)
                 if slot is None and compact:
@@ -53,10 +56,17 @@ def pack_instance(sample, *, compact=True):
                     return pack_instance(sample, compact=False)
                 if slot is None:
                     raise KeyError(option.resource_id)
+                ordered = ordered and previous < slot
+                previous = slot
                 cell = t * columns + slot
                 upload[cell] = option.upload_time
                 processing[cell] = option.processing_time
                 download[cell] = option.download_time
+            if not ordered:
+                if ranks is None:
+                    ranks = array("i", range(columns)) * nt
+                for rank, candidate in enumerate(task.options):
+                    ranks[t * columns + slot_ids[candidate.resource_id]] = rank
         if compact:
             del slot_ids[item.owner_device_id]
         for parent, child in item.dependencies:
@@ -70,6 +80,8 @@ def pack_instance(sample, *, compact=True):
     ints = array("i")
     for block in (workflow, owners, first, parents, offsets, edges, [r.numeric_id for r in resources]):
         ints.extend(block)
+    if ranks is not None:
+        ints.extend(ranks)
     floats = array("d", releases)
     for block in (upload, processing, download):
         floats.extend(block)
@@ -144,7 +156,28 @@ def attach_programs(instance, pairs, encode):
         len(opcodes),
     )
     # B04's fixed training grammar has no ephemeral numeric constants.
-    return sized, ints + offsets + opcodes, floats + array("d", [0.0]) * len(opcodes)
+    base = instance_ints(shape)
+    if len(ints) == base:
+        words = ints + offsets + opcodes
+    else:
+        words = ints[:base]
+        words.extend(offsets)
+        words.extend(opcodes)
+        words.extend(ints[base:])
+    return sized, words, floats + array("d", [0.0]) * len(opcodes)
+
+
+def instance_ints(shape):
+    return 3 * shape.tasks + 2 * shape.workflows + 2 + shape.edges + shape.resources
+
+
+def option_ranks(shape, ints, columns):
+    start = instance_ints(shape) + 2 * shape.policies + 1 + shape.words
+    if len(ints) == start:
+        return None
+    if len(ints) != start + shape.tasks * columns:
+        raise ValueError("Invalid packed option rank table")
+    return ct.cast(ints.buffer_info()[0] + start * ints.itemsize, INT_PTR)
 
 
 @lru_cache(maxsize=1)
@@ -179,6 +212,17 @@ def _native_functions(path):
                          INT_PTR, DOUBLE_PTR, ct.c_int, ct.POINTER(ct.c_float)]
         many.restype = ct.c_char_p
     return dense, compact, many
+
+
+@lru_cache(maxsize=2)
+def ranked_function(path):
+    library = ct.CDLL(path)
+    fn = getattr(library, "full_fitness_ranked", None)
+    if fn is None:
+        raise RuntimeError("Rebuild the GPU library to preserve per-task option order")
+    fn.argtypes = [*_native_functions(path)[0].argtypes, ct.c_int, INT_PTR]
+    fn.restype = ct.c_char_p
+    return fn
 
 
 def native_function(path):
@@ -234,7 +278,11 @@ def device_scores(packed, lanes, engine):
     legacy, compact, _ = _native_functions(selected_library(engine))
     columns = option_columns(shape, floats)
     options = ()
-    if compact is not None:
+    ranks = option_ranks(shape, ints, columns)
+    if ranks is not None:
+        fn = ranked_function(selected_library(engine))
+        options = (columns, ranks)
+    elif compact is not None:
         fn = compact
         options = (columns,)
     else:
@@ -271,7 +319,7 @@ def device_scores(packed, lanes, engine):
 def device_test_scores(cases, lanes, engine):
     """Evaluate one selected pair on a batch of independent test streams."""
     _, _, fn = _native_functions(selected_library(engine))
-    if fn is None:
+    if fn is None or any(option_ranks(d, i, option_columns(d, x)) is not None for d, i, x in cases):
         values, kernel, wall = [], 0.0, 0.0
         for case in cases:
             scores, timing = device_scores(case, lanes, engine)

@@ -26,7 +26,7 @@ struct Input {
     const Program *decoded;
     int columns;
     const int *workflow, *owner, *first, *parents, *child_offsets, *children, *numeric, *programs, *code;
-    const int *initial_heap;
+    const int *initial_heap, *option_ranks = nullptr, *release_ids = nullptr;
     const double *release, *upload, *processing, *download, *literals;
 };
 struct State {
@@ -34,7 +34,9 @@ struct State {
     double *sent, *arrival, *start, *computed, *finish, *available, *waiting_work, *waiting_total;
 };
 struct Scratch {
-    int heap_size, stage_size, event, count, chosen, events, error;
+    int heap_size, stage_size;
+    // The event-controller lane publishes these values to the whole block after barriers.
+    volatile int event, count, chosen, events, error;
     double now;
     int picks[128];
     double scores[128];
@@ -196,11 +198,13 @@ FOG_HD int compare_event(int aev, int bev, Shape d, Input a, State s) {
     if (ka != kb)
         return ka < kb ? -1 : 1;
     if (ka == Release)
-        return ia <= ib ? -1 : 1;
+        return (a.release_ids ? a.release_ids[ia] <= a.release_ids[ib] : ia <= ib) ? -1 : 1;
     if (ka == Finish) {
         const int ra = s.route[ia], rb = s.route[ib];
         if ((ra < d.mobiles) != (rb < d.mobiles))
             return ra < d.mobiles ? -1 : 1;
+        if (ra < d.mobiles)
+            return a.numeric[a.owner[a.workflow[ia]]] < a.numeric[a.owner[a.workflow[ib]]] ? -1 : 1;
         return a.numeric[ra] < a.numeric[rb] ? -1 : 1;
     }
     return 0;
@@ -292,6 +296,11 @@ FOG_HD void decode_program(const int *code, int length, Program &program) {
 FOG_HD size_t option_cell(int t, int r, Shape d, Input a) {
     const int col = a.columns == d.resources ? r : (r < d.mobiles ? 0 : r - d.mobiles + 1);
     return static_cast<size_t>(t) * a.columns + col;
+}
+FOG_HD bool earlier_option(int task, int r, int other, Shape d, Input a) {
+    if (a.option_ranks)
+        return a.option_ranks[option_cell(task, r, d, a)] < a.option_ranks[option_cell(task, other, d, a)];
+    return r < other;
 }
 FOG_HD double apply_op(int op, double x, double b) {
     switch (op) {
@@ -392,27 +401,27 @@ FOG_HD double score(int t, int r, bool routing, int p, Shape d, Input a, State s
     }
     return stack[0];
 }
-FOG_HD bool better(int j, double x, int other, double y, bool routing, Input a, State s) {
+FOG_HD bool better(int j, double x, int other, double y, bool routing, Input a, State s, int item, Shape d) {
     if (other < 0)
         return true;
     int cmp = compare_double(x, y);
     if (cmp)
         return cmp < 0;
-    if (!routing) {
-        int wi = a.workflow[s.list[j]], wo = a.workflow[s.list[other]];
-        if (a.release[wi] != a.release[wo])
-            return a.release[wi] < a.release[wo];
-        if (a.owner[wi] != a.owner[wo])
-            return a.owner[wi] < a.owner[wo];
-        if (wi != wo)
-            return wi < wo;
-    }
+    if (routing)
+        return earlier_option(item, j, other, d, a);
+    int wi = a.workflow[s.list[j]], wo = a.workflow[s.list[other]];
+    if (a.release[wi] != a.release[wo])
+        return a.release[wi] < a.release[wo];
+    if (a.owner[wi] != a.owner[wo])
+        return a.owner[wi] < a.owner[wo];
+    if (wi != wo)
+        return wi < wo;
     return j < other;
 }
 FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, State s, Scratch &c) {
     if (!routing && count == 1)
         return 0;
-    if (routing && a.decoded && !a.decoded[1].resource_dependent) {
+    if (routing && !a.option_ranks && a.decoded && !a.decoded[1].resource_dependent) {
         if (!lane()) {
             c.chosen = -1;
             for (int col = 0; col < count; ++col) {
@@ -438,7 +447,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
         if (routing && a.processing[option_cell(t, r, d, a)] <= 0.)
             continue;
         double x = score(t, r, routing, p, d, a, s, c.now);
-        if (better(candidate, x, best, value, routing, a, s)) {
+        if (better(candidate, x, best, value, routing, a, s, item, d)) {
             best = candidate;
             value = x;
         }
@@ -452,7 +461,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
             int candidate = __shfl_down_sync(mask, best, offset);
             double candidate_value = __shfl_down_sync(mask, value, offset);
             if (local_lane + offset < 32 && candidate >= 0 &&
-                better(candidate, candidate_value, best, value, routing, a, s)) {
+                better(candidate, candidate_value, best, value, routing, a, s, item, d)) {
                 best = candidate;
                 value = candidate_value;
             }
@@ -470,7 +479,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
         if (!lane()) {
             for (int w = 1; w < lanes() / 32; ++w) {
                 int candidate = c.picks[w];
-                if (candidate >= 0 && better(candidate, c.scores[w], best, value, routing, a, s)) {
+                if (candidate >= 0 && better(candidate, c.scores[w], best, value, routing, a, s, item, d)) {
                     best = candidate;
                     value = c.scores[w];
                 }
@@ -489,7 +498,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
     if (lane() % group == 0) {
         for (int j = lane() + 1; j < lanes() && j < lane() + group; ++j) {
             int candidate = c.picks[j];
-            if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s)) {
+            if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s, item, d)) {
                 best = candidate;
                 value = c.scores[j];
             }
@@ -501,7 +510,7 @@ FOG_HD int choose(int item, int count, bool routing, int p, Shape d, Input a, St
     if (!lane()) {
         for (int j = group; j < lanes(); j += group) {
             int candidate = c.picks[j];
-            if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s)) {
+            if (candidate >= 0 && better(candidate, c.scores[j], best, value, routing, a, s, item, d)) {
                 best = candidate;
                 value = c.scores[j];
             }
@@ -540,7 +549,12 @@ FOG_HD void queue_sums(int t, int r, bool add, Shape d, Input a, State s) {
         s.waiting_total[r] -= total;
     }
 }
-FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, double *fitness) {
+struct GPController {
+    static constexpr bool distributed = false;
+};
+template <class Controller = GPController>
+FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, double *fitness,
+                     Controller policy = {}) {
     for (int t = lane(); t < d.tasks; t += lanes()) {
         s.degree[t] = a.parents[t];
         if (!a.decoded || !a.decoded[1].static_route)
@@ -592,6 +606,8 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
         if (kind == Start && !lane()) {
             int r = s.route[t];
             s.pending[r] = 0;
+            if constexpr (Controller::distributed)
+                policy.start(t, r, c.now, s);
             s.available[r] = s.finish[t];
             push(event(t, Finish), s.stage, c.stage_size, d, a, s);
         }
@@ -599,13 +615,24 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
             int r = s.route[t];
             if (!lane()) {
                 --s.remaining[a.workflow[t]];
+                if constexpr (Controller::distributed)
+                    policy.complete(t, r, a, s);
                 if (!s.pending[r])
                     for (int j = s.head[r]; j >= 0; j = s.next[j])
                         s.list[c.count++] = j;
             }
             barrier();
             if (c.count) {
-                int pos = choose(r, c.count, false, p, d, a, s, c);
+                int pos;
+                if constexpr (Controller::distributed) {
+                    pos = 0;
+                    if (!lane())
+                        for (int i = 1; i < c.count; ++i)
+                            if (policy.tail[s.list[i]] > policy.tail[s.list[pos]])
+                                pos = i;
+                } else {
+                    pos = choose(r, c.count, false, p, d, a, s, c);
+                }
                 if (!lane()) {
                     int chosen = s.list[pos], prev = pos ? s.list[pos - 1] : -1;
                     if (prev < 0)
@@ -635,9 +662,15 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
                     s.list[c.count++] = root;
         barrier();
         if (kind == Finish || kind == Release) {
+            if constexpr (Controller::distributed) {
+                if (c.count)
+                    policy.dispatch(d, a, s, c);
+                if (c.error)
+                    break;
+            }
             for (int j = 0; j < c.count; ++j) {
                 int ready = s.list[j];
-                int r = a.decoded && a.decoded[1].static_route
+                int r = Controller::distributed || (a.decoded && a.decoded[1].static_route)
                             ? s.route[ready]
                             : choose(ready, a.columns, true, p, d, a, s, c);
                 if (!lane()) {
@@ -655,12 +688,16 @@ FOG_HD void simulate(int p, Shape d, Input a, State s, Scratch &c, int *status, 
     if (!lane()) {
         double last = 0.;
         for (int w = 0; w < d.workflows; ++w)
-            if (s.remaining[w])
+            if (s.remaining[w] && !c.error)
                 c.error = 2;
         for (int t = a.first[d.warmup]; t < d.tasks; ++t)
             last = maximum(last, s.finish[t]);
         status[p] = c.error ? -c.error : c.events;
-        fitness[p] = last - a.release[d.warmup];
+        double origin = a.release[d.warmup];
+        for (int w = d.warmup + 1; w < d.workflows; ++w)
+            if (a.release[w] < origin)
+                origin = a.release[w];
+        fitness[p] = last - origin;
     }
 }
 } // namespace fitness
